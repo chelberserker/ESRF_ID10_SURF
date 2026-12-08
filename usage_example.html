@@ -58,12 +58,12 @@ import numpy as np
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[2]:
 </pre></div>
 </div>
-<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>FileDir = &#39;/mnt/data/ls3582/id10-surf/20251120/RAW_DATA/DPPC_0PS/DPPC_0PS_0002/&#39;
-FileName = &#39;DPPC_0PS_0002.h5&#39;
+<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>FileDir = '/mnt/data/ls3582/id10-surf/20251120/RAW_DATA/DPPC_0PS/DPPC_0PS_0002/'
+FileName = 'DPPC_0PS_0002.h5'
 
 file = FileDir+FileName
 
-SavingDir = FileDir.replace(&#39;RAW_DATA&#39;, &#39;PROCESSED_DATA&#39;)  ### optional. If this argument is not given to the class, data will be saved in the folder where the script runs
+SavingDir = FileDir.replace('RAW_DATA', 'PROCESSED_DATA')  ### optional. If this argument is not given to the class, data will be saved in the folder where the script runs
 
 zgH_ScanN_list = [21]   ### optional z-scan for normalization of intensity
 refl_ScanN_list = [22,23] ### actual XRR scans
@@ -74,7 +74,7 @@ gid_ScanN_list = [25]
 (PX0, PY0) = (401, 300)
 (dPX, dPY) = (8, 5)
 bckg_gap = 3
-monitor_name = &#39;ionch2&#39;
+monitor_name = 'ionch2'
 </pre></div>
 </div>
 </div>
@@ -85,8 +85,8 @@ monitor_name = &#39;ionch2&#39;
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[3]:
 </pre></div>
 </div>
-<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>refl = XRR(file, refl_ScanN_list, alpha_i_name=&#39;mu&#39;, PX0=PX0, PY0=PY0, dPX=dPX, dPY=dPY, bckg_gap=bckg_gap, monitor_name=monitor_name ,saving_dir=SavingDir)
-zgH = XRR(file, zgH_ScanN_list, alpha_i_name=&#39;zgH&#39;, PX0=PX0, PY0=PY0, dPX=dPX, dPY=dPY, bckg_gap=bckg_gap, monitor_name=monitor_name)
+<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>refl = XRR(file, refl_ScanN_list, alpha_i_name='mu', PX0=PX0, PY0=PY0, dPX=dPX, dPY=dPY, bckg_gap=bckg_gap, monitor_name=monitor_name ,saving_dir=SavingDir)
+zgH = XRR(file, zgH_ScanN_list, alpha_i_name='zgH', PX0=PX0, PY0=PY0, dPX=dPX, dPY=dPY, bckg_gap=bckg_gap, monitor_name=monitor_name)
 
 
 ### Plot one of the detector images for diagnostic, i.e. reflected beam is out of the signal box, parasitic scattering in the background, etc.
@@ -135,7 +135,7 @@ Reflectivity is fully corrected.
 </pre></div>
 </div>
 <div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span># Plot reflectivity on a new Figure
-refl.plot_reflectivity(save=True, fmt=&#39;s&#39;, markersize=6, color=&#39;k&#39;, markerfacecolor=&#39;w&#39;, capsize=3)
+refl.plot_reflectivity(save=True, fmt='s', markersize=6, color='k', markerfacecolor='w', capsize=3)
 
 # Same, but multiplied by q_z^4
 #refl.plot_reflectivity_qz4()
@@ -143,7 +143,7 @@ refl.plot_reflectivity(save=True, fmt=&#39;s&#39;, markersize=6, color=&#39;k&#3
 ### Save as 3-column .dat file
 refl.save_reflectivity()
 ### Save metadata-rich ORSO-compliant file
-refl.save_reflectivity(format=&#39;orso&#39;, owner=&#39;Harvard&#39;, creator=&#39;John Doe&#39;)
+refl.save_reflectivity(format='orso', owner='Harvard', creator='John Doe')
 </pre></div>
 </div>
 </div>
@@ -216,7 +216,7 @@ Starting q-space mapping.
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[6]:
 </pre></div>
 </div>
-<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>calibration_filename = &#39;/mnt/data/ls3582/id10-surf/20251120/RAW_DATA/eh1_exp_2025_11_17/eh1_exp_2025_11_17_0001/eh1_exp_2025_11_17_0001.h5&#39;
+<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>calibration_filename = '/mnt/data/ls3582/id10-surf/20251120/RAW_DATA/eh1_exp_2025_11_17/eh1_exp_2025_11_17_0001/eh1_exp_2025_11_17_0001.h5'
 PPD, mythen_gap = GID.calibrate_mythen(filename=calibration_filename, scanN=59, plot=True)
 </pre></div>
 </div>
@@ -243,7 +243,7 @@ Calibrating Mythen from scan #59
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[7]:
 </pre></div>
 </div>
-<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>gid = GID(file, gid_ScanN_list, PX0=50, PPD=PPD, mythen_gap=mythen_gap, alpha_i_name=&#39;mu&#39;, I0=2e12, saving_dir=SavingDir)
+<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>gid = GID(file, gid_ScanN_list, PX0=50, PPD=PPD, mythen_gap=mythen_gap, alpha_i_name='mu', I0=2e12, saving_dir=SavingDir)
 fig, ax = gid.plot_quick_analysis(save=True)
 </pre></div>
 </div>
@@ -287,10 +287,10 @@ Saving standard GID plot.
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[8]:
 </pre></div>
 </div>
-<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>fig, [ax0, ax1] = plt.subplots(1,2, figsize=(8,4), layout=&#39;tight&#39;)
-gid.plot_qxy_cut(0, 0.4, ax=ax0, marker=&#39;s&#39;, alpha=0.8)            ## plot cut
+<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>fig, [ax0, ax1] = plt.subplots(1,2, figsize=(8,4), layout='tight')
+gid.plot_qxy_cut(0, 0.4, ax=ax0, marker='s', alpha=0.8)            ## plot cut
 gid.plot_qxy_cut(0.5, 1, ax=ax0, alpha=0.8)
-ax0.legend(loc = &#39;lower right&#39;)
+ax0.legend(loc = 'lower right')
 gid.save_qxy_cut(0, 0.4)                   ## save the same cut as txt file
 gid.save_qxy_cut(0.5, 1)
 
@@ -336,8 +336,8 @@ GID cut saved as: /mnt/data/ls3582/id10-surf/20251120/PROCESSED_DATA/DPPC_0PS/DP
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[9]:
 </pre></div>
 </div>
-<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>fig, ax = plt.subplots(layout=&#39;tight&#39;)
-gid.plot_2D_image(ax=ax, cmap=&#39;jet&#39;)   ### this function takes kwargs for imshow
+<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>fig, ax = plt.subplots(layout='tight')
+gid.plot_2D_image(ax=ax, cmap='jet')   ### this function takes kwargs for imshow
 ax.set_xlim((1.12,1.75))
 ax.set_ylim(0, 1.2)
 <br/></pre></div>
@@ -368,8 +368,8 @@ ax.set_ylim(0, 1.2)
 </div>
 <div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>qz, qz_cut  = gid.get_qz_cut(1.25, 1.4)
 new_qz, new_qz_cut, new_qz_e = rebin(qz[200:1200], qz_cut[200:1200],np.ones(len(qz[200:1200])), number_of_bins=40)
-plt.plot(qz, qz_cut, &#39;o&#39;, alpha=0.5)
-plt.plot(new_qz, new_qz_cut, &#39;o&#39;, alpha=0.8)
+plt.plot(qz, qz_cut, 'o', alpha=0.5)
+plt.plot(new_qz, new_qz_cut, 'o', alpha=0.8)
 </pre></div>
 </div>
 </div>
@@ -410,7 +410,7 @@ plt.plot(new_qz, new_qz_cut, &#39;o&#39;, alpha=0.8)
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[11]:
 </pre></div>
 </div>
-<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>gid.analyze_peak(*gid.get_qz_cut(1.25, 1.4), limits=(0.1, 1.2), model=&#39;gaussian&#39;, background=&#39;constant&#39;, filename_prefix=f&#39;qz_fit_result_pi_{gid.Pi}&#39;, save=True)
+<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>gid.analyze_peak(*gid.get_qz_cut(1.25, 1.4), limits=(0.1, 1.2), model='gaussian', background='constant', filename_prefix=f'qz_fit_result_pi_{gid.Pi}', save=True)
 </pre></div>
 </div>
 </div>
@@ -442,7 +442,7 @@ Fit parameters saved to /mnt/data/ls3582/id10-surf/20251120/PROCESSED_DATA/DPPC_
 <div class="prompt highlight-none notranslate"><div class="highlight"><pre><span></span>[12]:
 </pre></div>
 </div>
-<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>gid.analyze_peak(*gid.get_qxy_cut(0, 0.25), filename_prefix=f&#39;qxy_fit_result_pi_{gid.Pi}&#39;,model=&#39;voigt&#39;, save=True)
+<div class="input_area highlight-ipython2 notranslate"><div class="highlight"><pre><span></span>gid.analyze_peak(*gid.get_qxy_cut(0, 0.25), filename_prefix=f'qxy_fit_result_pi_{gid.Pi}',model='voigt', save=True)
 </pre></div>
 </div>
 </div>
@@ -590,7 +590,7 @@ Scan already processed and saved to h5: Unable to synchronously create group (na
     </div>
     <div class="footer" role="contentinfo">
     &#169; Copyright 2025, Egor A. Bersenev.
-      Created using <a href="https://www.sphinx-doc.org/">Sphinx</a> 9.1.0.
+      Created using <a href="https://www.sphinx-doc.org/">Sphinx</a> 9.1.1.
     </div>
   </body>
 </html>
