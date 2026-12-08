@@ -10,7 +10,8 @@ from datetime import datetime
 import matplotlib.patches as patches
 import matplotlib.pyplot as plt
 import numpy as np
-from docutils.utils.math.latex2mathml import layout_styles
+
+from ..utils import decode_h5_string
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(message)s')
@@ -69,35 +70,41 @@ class GIXS:
 
         self.data = np.empty((0, 0))
 
-    def __load_single_scan__(self, scan_n:str):
+    @staticmethod
+    def _get_required_dataset(h5_file: h5py.File, path: str) -> np.ndarray:
+        ds = h5_file.get(path)
+        if ds is None:
+            raise KeyError(f"Required HDF5 dataset not found: '{path}'")
+        return np.asarray(ds[()])
+
+    def __load_single_scan__(self, scan_n: str):
         with h5py.File(self.file, "r") as f:
             base_path = f"{scan_n}.1"
             meas_path = f"{base_path}/measurement/"
             posi_path = f"{base_path}/instrument/positioners/"
 
-            ### Trying to catch an exception here
-            try:
-                __incident_angle = f.get(f"{meas_path}{self.alpha_i_name}")
-                if __incident_angle is None:
-                    __incident_angle_path = posi_path
-                else:
-                    __incident_angle_path = meas_path
-            except:
-                print(__incident_angle)
+            if f.get(f"{meas_path}{self.alpha_i_name}") is not None:
+                incident_angle_path = meas_path
+            else:
+                incident_angle_path = posi_path
 
+            sample_ds = f.get(f"{base_path}/sample/name")
+            sample_name = decode_h5_string(sample_ds[()]) if sample_ds is not None else ""
 
+            pi_ds = f.get(f"{meas_path}fb_Pi")
+            pi_val = float(np.mean(pi_ds[()])) if pi_ds is not None else 100.0
 
             data_dict = {
-                'data': np.array(f.get(f"{meas_path}{self.detector_name}")),
-                'alpha_i': np.array(f.get(f"{__incident_angle_path}{self.alpha_i_name}")),
-                'monitor': np.array(f.get(f"{meas_path}{self.monitor_name}")),
-                'transmission': np.array(f.get(f"{meas_path}{self.transmission_name}")),
-                'attenuator': np.array(f.get(f"{meas_path}{self.att_name}")),
-                'cnttime': np.array(f.get(f"{meas_path}{self.cnttime_name}")),
-                'energy': np.array(f.get(f"{posi_path}{self.energy_name}")),
-                'sample_name': str(f.get(f"{base_path}/sample/name/")[()])[2:-1:1],
+                'data': self._get_required_dataset(f, f"{meas_path}{self.detector_name}"),
+                'alpha_i': self._get_required_dataset(f, f"{incident_angle_path}{self.alpha_i_name}"),
+                'monitor': self._get_required_dataset(f, f"{meas_path}{self.monitor_name}"),
+                'transmission': self._get_required_dataset(f, f"{meas_path}{self.transmission_name}"),
+                'attenuator': self._get_required_dataset(f, f"{meas_path}{self.att_name}"),
+                'cnttime': self._get_required_dataset(f, f"{meas_path}{self.cnttime_name}"),
+                'energy': self._get_required_dataset(f, f"{posi_path}{self.energy_name}"),
+                'sample_name': sample_name,
+                'Pi': pi_val,
             }
-
 
         logger.info('Loaded scan #%s', scan_n)
         return data_dict
@@ -218,6 +225,8 @@ class GIXS:
         if plot_roi is False:
             if ax is None:
                 fig, ax = plt.subplots(1,1,figsize=(6,6), layout='tight')
+            else:
+                fig = ax.get_figure()
 
             ax.plot(res[0], res[1])
             ax.set_xlabel(res.unit.label)
@@ -225,9 +234,8 @@ class GIXS:
 
         else:
             if ax is not None:
-                logger.error('plot_roi does not work with supplied axis!')
-            else:
-                fig, ax = plt.subplots(1,2,figsize=(12,6), layout='tight')
+                raise ValueError('plot_roi does not work with a supplied axis.')
+            fig, ax = plt.subplots(1,2,figsize=(12,6), layout='tight')
 
 
             res_2d_patch = self.integrate_single(frame, ip_range=(qxy_min, qxy_max))

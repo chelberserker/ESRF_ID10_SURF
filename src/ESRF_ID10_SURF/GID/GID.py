@@ -8,6 +8,10 @@ import matplotlib.patches as patches
 import lmfit
 from lmfit.models import GaussianModel, LorentzianModel, VoigtModel, PseudoVoigtModel, LinearModel, ConstantModel
 
+from ..utils import decode_h5_string, safe_join, sanitize_filename_component
+
+MAX_MYTHEN_GAP = 1000
+
 # --- Main GID Class ---
 
 class GID:
@@ -76,7 +80,18 @@ class GID:
             **kwargs: Arbitrary keyword arguments.
         """
         self.file = file
-        self.scans = np.array(scans)
+        self.scans = np.atleast_1d(np.asarray(scans))
+        if self.scans.size == 0:
+            raise ValueError("scans must contain at least one scan number.")
+        if not (0 <= int(mythen_gap) <= MAX_MYTHEN_GAP):
+            raise ValueError(
+                f"mythen_gap must be between 0 and {MAX_MYTHEN_GAP}, got {mythen_gap}."
+            )
+        if PPD == 0:
+            raise ValueError("PPD must be non-zero.")
+        if I0 <= 0:
+            raise ValueError(f"I0 must be positive, got {I0}.")
+
         self.alpha_i_name = alpha_i_name
         self.detector_name = detector_name
         self.monitor_name = monitor_name
@@ -87,7 +102,7 @@ class GID:
         self.angle_name = angle_name
 
         self.PX0 = PX0
-        self.mythen_gap = mythen_gap
+        self.mythen_gap = int(mythen_gap)
         self.PPD = PPD
         self.I0 = I0
 
@@ -116,44 +131,56 @@ class GID:
         self.__process_2D_data__()
         self._check_saving_dir()
 
-    def __load_single_scan__(self, ScanN):
+    @staticmethod
+    def _get_required_dataset(h5_file, path):
+        ds = h5_file.get(path)
+        if ds is None:
+            raise KeyError(f"Required HDF5 dataset not found: '{path}'")
+        return ds
+
+    def __load_single_scan__(self, ScanN, h5_file=None):
         """
         Load data for a single scan from the HDF5 file.
 
         Args:
-            ScanN (str): The scan numbers are a list of scans.
+            ScanN (str): The scan number as a string.
+            h5_file (h5py.File, optional): Open HDF5 file handle to reuse.
 
         Raises:
             Exception: If there is an error reading the file or dataset.
         """
         print('Loading scan #{}'.format(ScanN))
+
+        def _read(f):
+            self.data = self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.detector_name}")[()]
+            self.angle = self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.angle_name}")[()]
+            self.alpha_i = self._get_required_dataset(f, f"{ScanN}.1/instrument/positioners/{self.alpha_i_name}")[()]
+            self.monitor = self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.monitor_name}")[()]
+            self.transmission = self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.transmission_name}")[()]
+            self.attenuator = self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.att_name}")[()]
+            self.cnttime = self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.cnttime_name}")[()]
+
+            energy = self._get_required_dataset(f, f"{ScanN}.1/instrument/positioners/{self.energy_name}")[()]
+            self.energy = float(np.mean(energy))
+
+            sample_name_ds = f.get(f"{ScanN}.1/sample/name")
+            if sample_name_ds is not None:
+                self.sample_name = decode_h5_string(sample_name_ds[()])
+
+            pi_ds = f.get(f"{ScanN}.1/measurement/fb_Pi")
+            if pi_ds is not None:
+                Pi = np.mean(pi_ds[()])
+                if Pi < 90:
+                    self.Pi = int(np.round(Pi, 0))
+                else:
+                    self.Pi = ''
+
         try:
-            with h5py.File(self.file, "r") as f:
-                # Using [()] to read dataset into numpy array immediately
-                self.data = f.get(f"{ScanN}.1/measurement/{self.detector_name}")[()]
-
-                self.angle = f.get(f"{ScanN}.1/measurement/{self.angle_name}")[()]
-                self.alpha_i = f.get(f"{ScanN}.1/instrument/positioners/{self.alpha_i_name}")[()]
-                self.monitor = f.get(f"{ScanN}.1/measurement/{self.monitor_name}")[()]
-                self.transmission = f.get(f"{ScanN}.1/measurement/{self.transmission_name}")[()]
-                self.attenuator = f.get(f"{ScanN}.1/measurement/{self.att_name}")[()]
-                self.cnttime = f.get(f"{ScanN}.1/measurement/{self.cnttime_name}")[()]
-
-                energy = f.get(f"{ScanN}.1/instrument/positioners/{self.energy_name}")[()]
-                self.energy = float(energy)
-
-                sample_name_ds = f.get(f"{ScanN}.1/sample/name/")
-                if sample_name_ds:
-                    # Handle string decoding if necessary
-                    self.sample_name = str(sample_name_ds[()])[2:-1:1]
-
-                pi_ds = f.get(f"{ScanN}.1/measurement/fb_Pi")
-                if pi_ds:
-                    Pi = np.mean(pi_ds[()])
-                    if Pi < 90:
-                        self.Pi = int(np.round(Pi, 0))
-                    else:
-                        self.Pi = ''
+            if h5_file is not None:
+                _read(h5_file)
+            else:
+                with h5py.File(self.file, "r") as f:
+                    _read(f)
         except Exception as e:
             print(f"Error loading scan {ScanN}: {e}")
             raise
@@ -173,49 +200,51 @@ class GID:
         t0 = time.time()
         print("Start loading data.")
 
-        if len(self.scans) == 1:
-            ScanN = str(self.scans[0])
-            self.__load_single_scan__(ScanN)
-        else:
-            # Load first scan to initialize arrays
+        with h5py.File(self.file, "r") as f:
             first_ScanN = str(self.scans[0])
-            self.__load_single_scan__(first_ScanN)
+            self.__load_single_scan__(first_ScanN, h5_file=f)
 
-            # Append subsequent scans
-            with h5py.File(self.file, "r") as f:
+            if len(self.scans) > 1:
+                data_chunks = [self.data]
+                angle_chunks = [self.angle]
+                monitor_chunks = [self.monitor]
+                transm_chunks = [self.transmission]
+                att_chunks = [self.attenuator]
+                cnttime_chunks = [self.cnttime]
+
                 for each in self.scans[1:]:
                     ScanN = str(each)
                     print(f'Loading scan {ScanN}')
 
                     try:
-                        data = f.get(f"{ScanN}.1/measurement/{self.detector_name}")[skip_points:]
-                        self.data = np.append(self.data, data, axis=0)
-
-                        data_x = f.get(f"{ScanN}.1/measurement/{self.angle_name}")[
-                            ()]  # Assuming angle matches data points, adjusting skip_points if needed
-                        # Note: original code didn't slice data_x with skip_points, but did for others.
-                        # Assuming data_x (angle) aligns with detector data.
-                        # If data_x has same length as data, it should be sliced too?
-                        # Original code: self.angle = np.append(self.angle, data_x) (no slicing)
-                        # But typically measurement arrays are same length.
-                        # I will keep original behavior but it looks suspicious if skip_points > 0
-                        self.angle = np.append(self.angle, data_x)
-
-                        data_mon = f.get(f"{ScanN}.1/measurement/{self.monitor_name}")[skip_points:]
-                        self.monitor = np.append(self.monitor, data_mon)
-
-                        data_transm = f.get(f"{ScanN}.1/measurement/{self.transmission_name}")[skip_points:]
-                        self.transmission = np.append(self.transmission, data_transm)
-
-                        data_att = f.get(f"{ScanN}.1/measurement/{self.att_name}")[skip_points:]
-                        self.attenuator = np.append(self.attenuator, data_att)
-
-                        cnttime = f.get(f"{ScanN}.1/measurement/{self.cnttime_name}")[skip_points:]
-                        self.cnttime = np.append(self.cnttime, cnttime)
-
+                        data_chunks.append(
+                            self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.detector_name}")[skip_points:]
+                        )
+                        angle_chunks.append(
+                            self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.angle_name}")[skip_points:]
+                        )
+                        monitor_chunks.append(
+                            self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.monitor_name}")[skip_points:]
+                        )
+                        transm_chunks.append(
+                            self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.transmission_name}")[skip_points:]
+                        )
+                        att_chunks.append(
+                            self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.att_name}")[skip_points:]
+                        )
+                        cnttime_chunks.append(
+                            self._get_required_dataset(f, f"{ScanN}.1/measurement/{self.cnttime_name}")[skip_points:]
+                        )
                         print(f'Loaded scan #{ScanN}')
                     except Exception as e:
                         print(f"Error appending scan {ScanN}: {e}")
+
+                self.data = np.concatenate(data_chunks, axis=0)
+                self.angle = np.concatenate(angle_chunks, axis=0)
+                self.monitor = np.concatenate(monitor_chunks, axis=0)
+                self.transmission = np.concatenate(transm_chunks, axis=0)
+                self.attenuator = np.concatenate(att_chunks, axis=0)
+                self.cnttime = np.concatenate(cnttime_chunks, axis=0)
 
         print("Loading completed. Reading time %3.3f sec" % (time.time() - t0))
 
@@ -269,11 +298,9 @@ class GID:
         nx, ny = np.shape(self.data)
 
         # Handle gaps in detector modules (Mythen is built from 2 modules)
-        map2Dm = np.ones((nx, ny + self.mythen_gap))
-
         # Specific slicing for Mythen detector (1280 pixels per module)
-        # Original code had hardcoded indices: 0:1279 and 1280:2559
         if ny >= 2559:
+            map2Dm = np.ones((nx, ny + self.mythen_gap))
             map2Dm[:, 0:1279] = self.data[:, 0:1279]
             map2Dm[:, (1280 + self.mythen_gap):(2559 + self.mythen_gap)] = self.data[:, 1280:2559]
         else:
@@ -284,15 +311,13 @@ class GID:
         nxm, nym = np.shape(map2Dm)
 
         # Normalize by monitor and transmission
-        # Ensure monitor and transmission are properly broadcasted
-        # self.monitor is 1D (nx,), map2Dm is 2D (nx, nym)
-
         norm_factor = self.transmission * self.monitor / self.monitor[0]
         # Avoid division by zero
         norm_factor = np.where(norm_factor == 0, 1.0, norm_factor)
+        inv_norm = 1.0 / (norm_factor[:, np.newaxis] * self.I0)
 
-        self.data_gap = map2Dm / norm_factor[:, np.newaxis] / self.I0
-        self.data_gap_e = np.sqrt(map2Dm) / norm_factor[:, np.newaxis] / self.I0
+        self.data_gap = map2Dm * inv_norm
+        self.data_gap_e = np.sqrt(np.maximum(map2Dm, 0.0)) * inv_norm
 
         self.qz = self.get_qz(np.arange(nym))
         self.qxy = self.get_qxy(self.angle)
@@ -338,7 +363,7 @@ class GID:
 
         if save:
             print('Saving 2D GID map.')
-            self._save_figure(plt.gcf(), '2Dmap')
+            self._save_figure(ax0.get_figure(), '2Dmap')
 
         return ax0
 
@@ -377,8 +402,10 @@ class GID:
 
         self._ensure_sample_dir()
 
-        filename = self.saving_dir + '/GID_{}_scan_{}_qxy_cut_{}_{}_A.dat'.format(
-            self.sample_name, self.scans, qz_min, qz_max)
+        safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+        fname = 'GID_{}_scan_{}_qxy_cut_{}_{}_A.dat'.format(
+            safe_sample, self.scans, qz_min, qz_max)
+        filename = safe_join(self.saving_dir, fname)
 
         np.savetxt(filename, out.T)
         print('GID cut saved as: {}'.format(filename))
@@ -389,6 +416,8 @@ class GID:
         """
         if ax is None:
             fig, ax = plt.subplots(nrows=1, ncols=1, figsize=(6, 6), layout='tight')
+        else:
+            fig = ax.get_figure()
 
         ax.plot(x, y, 'o', markersize=5, label=label, **kwargs)
         ax.set_xlabel(xlabel)
@@ -398,8 +427,9 @@ class GID:
         if save:
             if filename is None:
                 raise ValueError("Filename must be provided if save is True.")
+            self._ensure_sample_dir()
             print(f'Saving plot to {filename}')
-            plt.savefig(filename)
+            fig.savefig(filename)
 
     def plot_qxy_cut(self, qz_min, qz_max, ax=None, save=False, **kwargs):
         """
@@ -414,7 +444,7 @@ class GID:
         """
         qxy, cut_qxy = self.get_qxy_cut(qz_min, qz_max)
         label = f'$Cut\\: {qz_min:.2f}<q_z<{qz_max:.2f}$'
-        filename = self.saving_dir + f'/qxy_cut_{qz_min}_{qz_max}_A.png' if save else None
+        filename = safe_join(self.saving_dir, f'qxy_cut_{qz_min}_{qz_max}_A.png') if save else None
         self._plot_cut(qxy, cut_qxy, '$q_{xy}, \\AA^{-1}$', 'Intensity', label, ax, save, filename, **kwargs)
 
     def get_qz_cut(self, qxy_min, qxy_max):
@@ -450,8 +480,10 @@ class GID:
 
         self._ensure_sample_dir()
 
-        filename = self.saving_dir + '/GID_{}_scan_{}_qz_cut_{}_{}_A.dat'.format(
-            self.sample_name, self.scans, qxy_min, qxy_max)
+        safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+        fname = 'GID_{}_scan_{}_qz_cut_{}_{}_A.dat'.format(
+            safe_sample, self.scans, qxy_min, qxy_max)
+        filename = safe_join(self.saving_dir, fname)
 
         np.savetxt(filename, out.T)
         print('GID cut saved as: {}'.format(filename))
@@ -469,7 +501,7 @@ class GID:
         """
         qz, cut_qz = self.get_qz_cut(qxy_min, qxy_max)
         label = f'$Cut\\: {qxy_min:.2f}<q_{{xy}}<{qxy_max:.2f}$'
-        filename = self.saving_dir + f'/qz_cut_{qxy_min}_{qxy_max}_A.png' if save else None
+        filename = safe_join(self.saving_dir, f'qz_cut_{qxy_min}_{qxy_max}_A.png') if save else None
         self._plot_cut(qz, cut_qz, '$q_{z}, \\AA^{-1}$', 'Intensity', label, ax, save, filename, **kwargs)
 
     def plot_quick_analysis(self, save=False, fig=None):
@@ -497,7 +529,7 @@ class GID:
         self.plot_qxy_cut(0.01, 0.3, ax=ax[1])
         self.plot_qxy_cut(0.5, 0.95, ax=ax[1])
 
-        plt.suptitle('GID : Sample {}, Scan {}, Pi = {} mN/m'.format(self.sample_name, self.scans, self.Pi))
+        fig.suptitle('GID : Sample {}, Scan {}, Pi = {} mN/m'.format(self.sample_name, self.scans, self.Pi))
 
         if save:
             print('Saving standard GID plot.')
@@ -509,10 +541,9 @@ class GID:
         """
         Check if the saving directory is set; if not, set a default based on the current working directory and sample name.
         """
-        if self.saving_dir:
-            pass
-        else:
-            self.saving_dir = os.getcwd() + f"/{self.sample_name}"
+        if not self.saving_dir:
+            safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+            self.saving_dir = safe_join(os.getcwd(), safe_sample)
 
 
     def _ensure_sample_dir(self):
@@ -533,8 +564,10 @@ class GID:
             suffix (str): Suffix to append to the filename.
         """
         self._ensure_sample_dir()
-        filename = self.saving_dir + '/GID_{}_scan_{}_{}.png'.format(
-            self.sample_name, self.scans, suffix)
+        safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+        safe_suffix = sanitize_filename_component(suffix, default="plot")
+        fname = 'GID_{}_scan_{}_{}.png'.format(safe_sample, self.scans, safe_suffix)
+        filename = safe_join(self.saving_dir, fname)
         fig.savefig(filename, dpi=200)
 
     # --- New Features ---
@@ -667,13 +700,15 @@ class GID:
 
         if save:
             self._ensure_sample_dir()
-            fname_base = f"{self.saving_dir}/{filename_prefix}_{self.sample_name}"
+            safe_prefix = sanitize_filename_component(filename_prefix, default="fit_result")
+            safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+            base_name = f"{safe_prefix}_{safe_sample}"
 
-            fig_name = f"{fname_base}.png"
+            fig_name = safe_join(self.saving_dir, f"{base_name}.png")
             fig.savefig(fig_name, dpi=100)
             print(f"Graph saved to {fig_name}")
 
-            txt_name = f"{fname_base}.txt"
+            txt_name = safe_join(self.saving_dir, f"{base_name}.txt")
             with open(txt_name, 'w') as f:
                 f.write(result.fit_report())
                 f.write('\n __________________________\n')
@@ -693,14 +728,14 @@ class GID:
         """
         if filename is None:
             self._ensure_sample_dir()
-            filename = self.saving_dir +'/GID_{}_2D.h5'.format(
-                self.sample_name, self.scans)
+            safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+            filename = safe_join(self.saving_dir, f'GID_{safe_sample}_2D.h5')
 
         try:
             with h5py.File(filename, 'a') as hf:
                 scan = hf.create_group(str(self.scans))
 
-                scan.create_dataset('intensity', data=self.data_gap)
+                scan.create_dataset('intensity', data=self.data_gap, compression='lzf')
                 scan.create_dataset('qxy', data=self.qxy)
                 scan.create_dataset('qz', data=self.qz)
 
@@ -713,6 +748,7 @@ class GID:
                 print(f"2D image saved to {filename}")
         except Exception as e:
             print(f"Scan already processed and saved to h5: {e}")
+
     def save_image_dat(self, filename=None):
         """
         Save the intensity map, qxy axis, and qz axis.
@@ -723,16 +759,17 @@ class GID:
 
         if filename is None:
             self._ensure_sample_dir()
-            filename = self.saving_dir +'/GID_{}_scan_{}_2D.dat'.format(self.sample_name, self.scans)
+            safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+            filename = safe_join(self.saving_dir, f'GID_{safe_sample}_scan_{self.scans}_2D.dat')
 
         qxy_size = len(self.qxy)
         qz_size = len(self.qz)
 
-        qxy_out = np.ravel(np.outer(self.qxy,np.ones(qz_size)))
-        qz_out = np.ravel(np.tile(self.qz, qxy_size))
+        qxy_out = np.repeat(self.qxy, qz_size)
+        qz_out = np.tile(self.qz, qxy_size)
         image_out = np.ravel(self.data_gap)
 
-        out = np.array([qxy_out, qz_out, image_out]).T
+        out = np.column_stack((qxy_out, qz_out, image_out))
         try:
             np.savetxt(filename, out)
             print(f"2D image saved to {filename}")
@@ -741,11 +778,7 @@ class GID:
 
     @staticmethod
     def line_step(x, slope, intercept, step_pos, step):
-        line_y = intercept + x * slope
-        step_y = np.zeros(len(x))
-        step_y[np.argwhere(x > step_pos)] = 1 * step
-        line_step = line_y + step_y
-        return line_step
+        return intercept + x * slope + np.where(x > step_pos, step, 0.0)
 
     @staticmethod
     def line_step_fitting(pars, x, data = None):
@@ -756,10 +789,7 @@ class GID:
         step = parvals['step']
         step_pos = parvals['step_pos']
 
-        line_y = intercept + x * slope
-        step_y = np.zeros(len(x))
-        step_y[np.argwhere(x > step_pos)] = 1 * step
-        model = line_y + step_y
+        model = intercept + x * slope + np.where(x > step_pos, step, 0.0)
 
         if data is None:
             return model
@@ -774,9 +804,8 @@ class GID:
         print('Calibrating Mythen from scan #{}'.format(scanN))
         try:
             with h5py.File(filename, "r") as f:
-                # Using [()] to read dataset into numpy array immediately
-                mythen = f.get(f"{scanN}.1/measurement/{detector_name}")[()]
-                angle = f.get(f"{scanN}.1/measurement/{angle_name}")[()]
+                mythen = GID._get_required_dataset(f, f"{scanN}.1/measurement/{detector_name}")[()]
+                angle = GID._get_required_dataset(f, f"{scanN}.1/measurement/{angle_name}")[()]
 
         except Exception as e:
             print(f"Error loading scan {scanN}: {e}")
@@ -803,9 +832,10 @@ class GID:
             ax.set_xlim(np.min(angle[~beam_pos.mask]), np.max(angle[~beam_pos.mask]))
             ax.set_ylim(np.min(beam_pos[~beam_pos.mask]), np.max(beam_pos[~beam_pos.mask]))
 
-            plt.text(34, 500, f"PPD = {-out.params['slope'].value:.2f}, \nmythen_gap = {int(out.params['step'].value)}")
+            ax.text(34, 500, f"PPD = {-out.params['slope'].value:.2f}, \nmythen_gap = {int(out.params['step'].value)}")
             if isinstance(plot, str):
-                plt.savefig(plot)
+                fig.savefig(plot)
+                plt.close(fig)
             else:
                 plt.show()
 
@@ -813,9 +843,4 @@ class GID:
         gap = int(out.params['step'].value)
 
         return ppd, gap
-
-
-
-
-
 

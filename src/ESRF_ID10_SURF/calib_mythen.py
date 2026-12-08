@@ -2,7 +2,6 @@ import argparse
 import sys
 import os
 import logging
-import yaml
 
 # Ensure we can import the package modules even if run as a script
 if __name__ == "__main__" and __package__ is None:
@@ -10,27 +9,7 @@ if __name__ == "__main__" and __package__ is None:
     __package__ = "ESRF_ID10_SURF"
 
 from .GID.GID import GID
-
-
-def parse_scans(scan_str):
-    """
-    Parse a string of scans into a list of integers.
-
-    Args:
-        scan_str: String of scans to parse
-    Returns:
-        list of integers
-    """
-    scans = []
-    parts = scan_str.split(',')
-    for part in parts:
-        part = part.strip()
-        if '-' in part:
-            start, end = map(int, part.split('-'))
-            scans.extend(range(start, end + 1))
-        else:
-            scans.append(int(part))
-    return scans
+from .utils import safe_join
 
 
 def make_saving_dir(saving, filename):
@@ -50,15 +29,19 @@ def make_saving_dir(saving, filename):
 def main():
     parser = argparse.ArgumentParser(description="ESRF ID10 SURF Mythen 2 Calibration CLI")
     parser.add_argument("filename", help="Filename of scans to parse")
-    parser.add_argument("scan_number", help="Scan number")
+    parser.add_argument("scan_number", type=int, help="Scan number (non-negative integer)")
     args = parser.parse_args()
 
+    if args.scan_number < 0:
+        print(f"Error: Scan number must be non-negative, got {args.scan_number}.")
+        sys.exit(1)
+
     if not os.path.exists(args.filename):
-        print(f"Error: Data file '{args.config}' not found.")
+        print(f"Error: Data file '{args.filename}' not found.")
         sys.exit(1)
 
     saving_dir = make_saving_dir("default", args.filename)
-    saving_file = saving_dir+f"/Mythen2_calib_{args.scan_number}.png"
+    saving_file = safe_join(saving_dir, f"Mythen2_calib_{args.scan_number}.png")
 
     try:
         os.makedirs(saving_dir, exist_ok=True)

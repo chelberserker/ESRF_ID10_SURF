@@ -18,7 +18,9 @@ from datetime import datetime
 import matplotlib.patches as patches
 import matplotlib.pyplot as plt
 import numpy as np
-import scipy.stats as stats
+from scipy.special import erf
+
+from ..utils import decode_h5_string, safe_join, sanitize_filename_component
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(message)s')
@@ -111,9 +113,9 @@ def rebin(q_vectors: np.ndarray,
     binned_R_e[nonzero_mask] = np.sqrt(1.0 / sum_weights[nonzero_mask])
 
     # Get rid of any empty, unused elements of the array.
-    cleaned_q = np.delete(binned_q, np.argwhere(binned_R == 0))
-    cleaned_R = np.delete(binned_R, np.argwhere(binned_R == 0))
-    cleaned_R_e = np.delete(binned_R_e, np.argwhere(binned_R == 0))
+    cleaned_q = binned_q[nonzero_mask]
+    cleaned_R = binned_R[nonzero_mask]
+    cleaned_R_e = binned_R_e[nonzero_mask]
 
     return cleaned_q, cleaned_R, cleaned_R_e
 
@@ -198,7 +200,21 @@ class XRR:
             I0 (float, optional): Intensity normalization. Defaults to 1e13.
         """
         self.file = file
-        self.scans = np.array(scans)
+        self.scans = np.atleast_1d(np.asarray(scans))
+        if self.scans.size == 0:
+            raise ValueError("scans must contain at least one scan number.")
+        if PX0 < 0 or PY0 < 0 or dPX <= 0 or dPY <= 0 or bckg_gap < 0:
+            raise ValueError(
+                f"Invalid ROI parameters: PX0={PX0}, PY0={PY0}, dPX={dPX}, dPY={dPY}, bckg_gap={bckg_gap}"
+            )
+        if (PY0 - 3 * dPY - bckg_gap) < 0 or (PX0 - dPX) < 0:
+            raise ValueError(
+                f"ROI or background slice would have negative pixel index "
+                f"(PX0={PX0}, PY0={PY0}, dPX={dPX}, dPY={dPY}, bckg_gap={bckg_gap})."
+            )
+        if I0 <= 0:
+            raise ValueError(f"I0 must be positive, got {I0}.")
+
         self.alpha_i_name = alpha_i_name
         self.detector_name = detector_name
         self.monitor_name = monitor_name
@@ -245,37 +261,60 @@ class XRR:
         self.energy = None
         self.bckg = None
         self.raw_counts = None
+        self._orig_transmission = None
+        self._I_signal_cut = None
+        self._I_backgr_cut = None
+        self._I_error = None
 
         self.__load_data__()
         self.__process_2D_data__()
         self._check_saving_dir()
 
-    def __load_single_scan__(self, scan_n: str) -> Dict[str, Any]:
+    @staticmethod
+    def _get_required_dataset(h5_file: h5py.File, path: str) -> np.ndarray:
+        ds = h5_file.get(path)
+        if ds is None:
+            raise KeyError(f"Required HDF5 dataset not found: '{path}'")
+        return np.asarray(ds[()])
+
+    def __load_single_scan__(self, scan_n: str, h5_file: Optional[h5py.File] = None) -> Dict[str, Any]:
         """
         Load data for a single scan.
 
         Args:
             scan_n (str): Scan number as a string.
+            h5_file (Optional[h5py.File]): Open HDF5 file handle to reuse.
 
         Returns:
             Dict[str, Any]: Dictionary containing loaded data components.
         """
-        #logger.info('Loading scan #%s', scan_n)
-        with h5py.File(self.file, "r") as f:
+        def _read(f: h5py.File) -> Dict[str, Any]:
             base_path = f"{scan_n}.1"
             meas_path = f"{base_path}/measurement/"
 
-            data_dict = {
-                'data': np.array(f.get(f"{meas_path}{self.detector_name}")),
-                'alpha_i': np.array(f.get(f"{meas_path}{self.alpha_i_name}")),
-                'monitor': np.array(f.get(f"{meas_path}{self.monitor_name}")),
-                'transmission': np.array(f.get(f"{meas_path}{self.transmission_name}")),
-                'attenuator': np.array(f.get(f"{meas_path}{self.att_name}")),
-                'cnttime': np.array(f.get(f"{meas_path}{self.cnttime_name}")),
-                'energy': np.array(f.get(f"{base_path}/instrument/positioners/{self.energy_name}")),
-                'sample_name': str(f.get(f"{base_path}/sample/name/")[()])[2:-1:1],
-                'Pi': np.mean(f.get(f"{meas_path}{'fb_Pi'}")),
+            sample_ds = f.get(f"{base_path}/sample/name")
+            sample_name = decode_h5_string(sample_ds[()]) if sample_ds is not None else ""
+
+            pi_ds = f.get(f"{meas_path}fb_Pi")
+            pi_val = float(np.mean(pi_ds[()])) if pi_ds is not None else 100.0
+
+            return {
+                'data': self._get_required_dataset(f, f"{meas_path}{self.detector_name}"),
+                'alpha_i': self._get_required_dataset(f, f"{meas_path}{self.alpha_i_name}"),
+                'monitor': self._get_required_dataset(f, f"{meas_path}{self.monitor_name}"),
+                'transmission': self._get_required_dataset(f, f"{meas_path}{self.transmission_name}"),
+                'attenuator': self._get_required_dataset(f, f"{meas_path}{self.att_name}"),
+                'cnttime': self._get_required_dataset(f, f"{meas_path}{self.cnttime_name}"),
+                'energy': self._get_required_dataset(f, f"{base_path}/instrument/positioners/{self.energy_name}"),
+                'sample_name': sample_name,
+                'Pi': pi_val,
             }
+
+        if h5_file is not None:
+            data_dict = _read(h5_file)
+        else:
+            with h5py.File(self.file, "r") as f:
+                data_dict = _read(f)
 
         logger.info('Loaded scan #%s', scan_n)
         return data_dict
@@ -289,36 +328,47 @@ class XRR:
                 Defaults to 1.
         """
         t0 = time.time()
-        #logger.info("Start loading data.")
 
-        first_scan_n = str(self.scans[0])
-        first_scan_data = self.__load_single_scan__(first_scan_n)
+        with h5py.File(self.file, "r") as f:
+            first_scan_data = self.__load_single_scan__(str(self.scans[0]), h5_file=f)
 
-        self.data = first_scan_data['data']
-        self.alpha_i = first_scan_data['alpha_i']
-        self.monitor = first_scan_data['monitor']
-        self.transmission = first_scan_data['transmission']
-        self.attenuator = first_scan_data['attenuator']
-        self.cnttime = first_scan_data['cnttime']
-        self.energy = first_scan_data['energy']
-        self.sample_name = first_scan_data['sample_name']
-        self.Pi = first_scan_data['Pi']
+            self.sample_name = first_scan_data['sample_name']
+            self.Pi = first_scan_data['Pi']
 
-        if len(self.scans) > 1:
-            for scan_num in self.scans[1:]:
-                scan_n = str(scan_num)
-                scan_data = self.__load_single_scan__(scan_n)
+            if len(self.scans) == 1:
+                self.data = first_scan_data['data']
+                self.alpha_i = first_scan_data['alpha_i']
+                self.monitor = first_scan_data['monitor']
+                self.transmission = first_scan_data['transmission']
+                self.attenuator = first_scan_data['attenuator']
+                self.cnttime = first_scan_data['cnttime']
+                self.energy = first_scan_data['energy']
+            else:
+                data_chunks = [first_scan_data['data']]
+                alpha_chunks = [first_scan_data['alpha_i']]
+                monitor_chunks = [first_scan_data['monitor']]
+                transm_chunks = [first_scan_data['transmission']]
+                att_chunks = [first_scan_data['attenuator']]
+                cnttime_chunks = [first_scan_data['cnttime']]
+                energy_chunks = [np.atleast_1d(first_scan_data['energy'])]
 
-                # Append with skipping points
-                self.data = np.append(self.data, scan_data['data'][skip_points:], axis=0)
-                self.alpha_i = np.append(self.alpha_i, scan_data['alpha_i'][skip_points:])
-                self.monitor = np.append(self.monitor, scan_data['monitor'][skip_points:])
-                self.transmission = np.append(self.transmission, scan_data['transmission'][skip_points:])
-                self.attenuator = np.append(self.attenuator, scan_data['attenuator'][skip_points:])
-                self.cnttime = np.append(self.cnttime, scan_data['cnttime'][skip_points:])
-                self.energy = np.append(self.energy, scan_data['energy'])
+                for scan_num in self.scans[1:]:
+                    scan_data = self.__load_single_scan__(str(scan_num), h5_file=f)
+                    data_chunks.append(scan_data['data'][skip_points:])
+                    alpha_chunks.append(scan_data['alpha_i'][skip_points:])
+                    monitor_chunks.append(scan_data['monitor'][skip_points:])
+                    transm_chunks.append(scan_data['transmission'][skip_points:])
+                    att_chunks.append(scan_data['attenuator'][skip_points:])
+                    cnttime_chunks.append(scan_data['cnttime'][skip_points:])
+                    energy_chunks.append(np.atleast_1d(scan_data['energy']))
 
-        #logger.info("Loading completed. Reading time %3.3f sec", time.time() - t0)
+                self.data = np.concatenate(data_chunks, axis=0)
+                self.alpha_i = np.concatenate(alpha_chunks, axis=0)
+                self.monitor = np.concatenate(monitor_chunks, axis=0)
+                self.transmission = np.concatenate(transm_chunks, axis=0)
+                self.attenuator = np.concatenate(att_chunks, axis=0)
+                self.cnttime = np.concatenate(cnttime_chunks, axis=0)
+                self.energy = np.concatenate(energy_chunks, axis=0)
 
     def __process_2D_data__(self):
         """
@@ -372,8 +422,13 @@ class XRR:
             mask_invalid = ~np.isfinite(I_err)
 
             # Calculate fallback: Is_cut_err / Is_cut
-            # Use np.divide to handle div by zero in fallback gracefully
-            fallback = np.divide(Is_cut_err, Is_cut, where=(Is_cut > 0))
+            # Use np.divide with explicit out array to avoid uninitialized memory
+            fallback = np.divide(
+                Is_cut_err,
+                Is_cut,
+                out=np.zeros_like(Is_cut_err, dtype=float),
+                where=(Is_cut > 0),
+            )
 
             # Apply fallback
             I_err[mask_invalid] = fallback[mask_invalid]
@@ -406,26 +461,41 @@ class XRR:
         I_Backgr_cut = np.nan_to_num(Ib_cut[:limit_len], nan=1e-11)
         I_error = np.nan_to_num(I_err[:limit_len], nan=1e-11)
 
-        self.qz = 4 * pi * np.sin(np.deg2rad(self.alpha_i)) / (12.398 / self.energy)
+        self._orig_transmission = self.transmission.copy()
+        self._I_signal_cut = I_Signal_cut
+        self._I_backgr_cut = I_Backgr_cut
+        self._I_error = I_error
 
-        # Reflectivity calculation
-        norm_factor = self.transmission * self.monitor / self.monitor[0]
-        self.reflectivity = (I_Signal_cut - I_Backgr_cut) / norm_factor / self.I0
-        self.reflectivity_error = np.abs(I_error * self.reflectivity)
-
-        self.bckg = I_Backgr_cut / norm_factor
-
-        self.raw_counts = I_Signal_cut
-
-
-        # Clip values
-        self.reflectivity[self.reflectivity <= 1e-12] = 1e-12
-        self.reflectivity_error[self.reflectivity_error <= 1e-13] = 1e-13
+        self._recompute_reflectivity_from_1d()
 
         self.Smap2D = np.array(self.Smap2D)
         self.Smap2D_e = np.array(self.Smap2D_e)
 
         #logger.info("Processing completed. Processing time %3.3f sec", time.time() - t0)
+
+    def _recompute_reflectivity_from_1d(self):
+        """
+        Recompute 1D reflectivity and errors from cached ROI counts using the
+        current ``self.I0`` without re-reading HDF5 data or re-integrating 2D frames.
+        """
+        self.transmission = self._orig_transmission.copy()
+        self.qz = 4 * pi * np.sin(np.deg2rad(self.alpha_i)) / (12.398 / self.energy)
+
+        norm_factor = self.transmission * self.monitor / self.monitor[0]
+        self.reflectivity = (self._I_signal_cut - self._I_backgr_cut) / norm_factor / self.I0
+        self.reflectivity_error = np.abs(self._I_error * self.reflectivity)
+
+        self.bckg = self._I_backgr_cut / norm_factor
+        self.raw_counts = self._I_signal_cut
+
+        # Clip values
+        self.reflectivity[self.reflectivity <= 1e-12] = 1e-12
+        self.reflectivity_error[self.reflectivity_error <= 1e-13] = 1e-13
+
+        self.footprint_correction_applied = False
+        self.corrected_doubles = False
+        self.replaced_transmission = False
+        self.is_rebinned = False
 
     def footprint_correction(self, sample_size: float = 1.0, beam_size: float = 9.6, correct_dir_beam: bool = True):
         """
@@ -446,16 +516,14 @@ class XRR:
             effective_alpha_rad = np.where(self.alpha_i != 0, alpha_rad, np.deg2rad(1e-3))
             footprint = 0.5 * beam_size / np.sin(effective_alpha_rad)
 
-            beam_fraction = (stats.norm.cdf(samplesize_microns / 2, 0, footprint) - stats.norm.cdf(-samplesize_microns / 2, 0, footprint))
+            # P(|X| <= L/2) for X ~ N(0, footprint^2) equals erf(L / (2 * sqrt(2) * footprint))
+            beam_fraction = erf(samplesize_microns / (2.0 * np.sqrt(2.0) * footprint))
 
             Icor = self.reflectivity / beam_fraction
 
             if correct_dir_beam:
-                i = 0
-                while i < len(self.qz) and self.qz[i] < Si_critical_angle:
-                    if Icor[i] > 1.15:
-                        Icor[i] = 1
-                    i += 1
+                prefix_mask = np.minimum.accumulate(self.qz < Si_critical_angle)
+                Icor[prefix_mask & (Icor > 1.15)] = 1.0
 
             self.reflectivity = Icor
             self.footprint_correction_applied = True
@@ -479,7 +547,7 @@ class XRR:
     def apply_auto_corrections(self, sample_size:float, beam_size:float, z_scan:'XRR'):
         self.correct_doubles()
         self.assert_i0(z_scan)
-        self.reprocess()
+        self._recompute_reflectivity_from_1d()
         self.correct_doubles()
         self.footprint_correction(sample_size, beam_size, correct_dir_beam=True)
         logger.info("Reflectivity is fully corrected.")
@@ -543,7 +611,11 @@ class XRR:
         ax0.ticklabel_format(axis='x', style='sci', scilimits=(0, 0))
         if save:
             logger.info('Saving Q-space map.')
-            plt.savefig('Qmap_{}_scan_{}.png'.format(self.sample_name, self.scans), dpi=300)
+            self._ensure_sample_dir()
+            safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+            safe_scans = sanitize_filename_component(str(self.scans), default="scans")
+            out_path = safe_join(self.saving_dir, f"Qmap_{safe_sample}_scan_{safe_scans}.png")
+            fig.savefig(out_path, dpi=300)
 
         return fig, ax0
 
@@ -568,12 +640,12 @@ class XRR:
 
         out = np.array([map_qx, map_qz, map_int]).T
 
-        if self.Pi<80:
-            filename = self.saving_dir + '/{}_2DMap_scan_{}_Pi_{:.0f}.dat'.format(
-                self.sample_name, self.scans, self.Pi)
+        safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+        if self.Pi < 80:
+            fname = '{}_2DMap_scan_{}_Pi_{:.0f}.dat'.format(safe_sample, self.scans, self.Pi)
         else:
-            filename = self.saving_dir + '/{}_XRR_scan_{}.dat'.format(
-                self.sample_name, self.scans)
+            fname = '{}_XRR_scan_{}.dat'.format(safe_sample, self.scans)
+        filename = safe_join(self.saving_dir, fname)
 
         np.savetxt(filename, out)
 
@@ -590,7 +662,7 @@ class XRR:
         """
         # Ensure indices sort by qz
         sort_indices = self.qz.argsort()
-        qz_tr = np.sort(self.qz) # or self.qz[sort_indices]
+        qz_tr = self.qz[sort_indices]
         R_tr = self.reflectivity[sort_indices]
         Rerr_tr = self.reflectivity_error[sort_indices]
         return np.array([qz_tr, R_tr, Rerr_tr])
@@ -623,7 +695,7 @@ class XRR:
 
 
         if save:
-            self._save_figure(plt.gcf(),'log')
+            self._save_figure(fig, 'log')
 
         return fig, ax
 
@@ -651,7 +723,7 @@ class XRR:
         ax.set_xlabel(r'$q_z, \AA^{-1}$')
         ax.set_ylabel(r'$\mathrm{Reflectivity}\cdot q_z^4$')
         if save:
-            self._save_figure(plt.gcf(),'qz4')
+            self._save_figure(fig, 'qz4')
 
 
         return fig, ax
@@ -674,12 +746,12 @@ class XRR:
 
         out = self.get_reflectivity().T
 
-        if self.Pi<80:
-            filename = self.saving_dir + '/{}_XRR_scan_{}_Pi_{:.0f}.dat'.format(
-                self.sample_name, self.scans, self.Pi)
+        safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+        if self.Pi < 80:
+            fname = '{}_XRR_scan_{}_Pi_{:.0f}.dat'.format(safe_sample, self.scans, self.Pi)
         else:
-            filename = self.saving_dir + '/{}_XRR_scan_{}.dat'.format(
-                self.sample_name, self.scans)
+            fname = '{}_XRR_scan_{}.dat'.format(safe_sample, self.scans)
+        filename = safe_join(self.saving_dir, fname)
 
         np.savetxt(filename, out)
         logger.info('Reflectivity saved to: %s', filename)
@@ -779,12 +851,12 @@ class XRR:
         dataset = orso.OrsoDataset(info=orso_info, data=data)
 
         # Filename logic
+        safe_sample = sanitize_filename_component(self.sample_name, default="sample")
         if self.Pi < 80:
-            filename = os.path.join(self.saving_dir, '{}_XRR_scan_{}_Pi_{:.0f}.ort'.format(
-                self.sample_name, self.scans, self.Pi))
+            fname = '{}_XRR_scan_{}_Pi_{:.0f}.ort'.format(safe_sample, self.scans, self.Pi)
         else:
-            filename = os.path.join(self.saving_dir, '{}_XRR_scan_{}.ort'.format(
-                self.sample_name, self.scans))
+            fname = '{}_XRR_scan_{}.ort'.format(safe_sample, self.scans)
+        filename = safe_join(self.saving_dir, fname)
 
         orso.save_orso([dataset], filename)
         logger.info('Reflectivity saved to: %s', filename)
@@ -832,9 +904,11 @@ class XRR:
         Args:
             filter_transmission (Dict[Any, float]): Mapping of attenuator position to transmission.
         """
-        _new_transmission = np.array([])
-        for point in self.attenuator:
-            _new_transmission = np.append(_new_transmission, [float(filter_transmission.get(point, 1.0))])
+        _new_transmission = np.fromiter(
+            (float(filter_transmission.get(point, 1.0)) for point in self.attenuator),
+            dtype=float,
+            count=len(self.attenuator),
+        )
 
         # Calculate scaling factor
         # Avoid division by zero
@@ -863,11 +937,14 @@ class XRR:
         Returns:
             Dict[float, np.ndarray]: Dictionary mapping values to their indices.
         """
-        u, c = np.unique(x, return_counts=True)
-        values_of_interest = u[c > 1]
-
-        indexes_multiple_values = {value: np.where(x == value)[0] for value in values_of_interest}
-        return indexes_multiple_values
+        order = np.argsort(x, kind='stable')
+        sorted_x = x[order]
+        unique_vals, first_idx, counts = np.unique(sorted_x, return_index=True, return_counts=True)
+        dup_mask = counts > 1
+        return {
+            val: order[start:start + cnt]
+            for val, start, cnt in zip(unique_vals[dup_mask], first_idx[dup_mask], counts[dup_mask])
+        }
 
     def calculate_corrected_transmission(self) -> Dict[Any, float]:
         """
@@ -1031,10 +1108,9 @@ class XRR:
         """
         Check if the saving directory is set; if not, set a default based on the current working directory and sample name.
         """
-        if self.saving_dir:
-            pass
-        else:
-            self.saving_dir = os.getcwd() + f"/{self.sample_name}"
+        if not self.saving_dir:
+            safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+            self.saving_dir = safe_join(os.getcwd(), safe_sample)
 
 
     def _ensure_sample_dir(self):
@@ -1056,12 +1132,15 @@ class XRR:
         """
         self._ensure_sample_dir()
 
-        if self.Pi<80:
-            filename = self.saving_dir + '/{}_XRR_scan_{}_Pi_{:.0f}_{}.png'.format(
-                self.sample_name, self.scans, self.Pi, suffix)
+        safe_sample = sanitize_filename_component(self.sample_name, default="sample")
+        safe_suffix = sanitize_filename_component(suffix, default="plot")
+        if self.Pi < 80:
+            fname = '{}_XRR_scan_{}_Pi_{:.0f}_{}.png'.format(
+                safe_sample, self.scans, self.Pi, safe_suffix)
         else:
-            filename = self.saving_dir + '/{}_XRR_scan_{}_{}.png'.format(
-                self.sample_name, self.scans, suffix)
+            fname = '{}_XRR_scan_{}_{}.png'.format(
+                safe_sample, self.scans, safe_suffix)
+        filename = safe_join(self.saving_dir, fname)
 
         fig.savefig(filename, dpi=200)
         logger.info('Plot saved to {}.'.format(filename))

@@ -2,6 +2,7 @@ import argparse
 import sys
 import os
 import logging
+import matplotlib.pyplot as plt
 import yaml
 
 # Ensure we can import the package modules even if run as a script
@@ -11,26 +12,7 @@ if __name__ == "__main__" and __package__ is None:
 
 from .XRR.XRR import XRR
 from .GID.GID import GID
-
-def parse_scans(scan_str):
-    """
-    Parse a string of scans into a list of integers.
-
-    Args:
-        scan_str: String of scans to parse
-    Returns:
-        list of integers
-    """
-    scans = []
-    parts = scan_str.split(',')
-    for part in parts:
-        part = part.strip()
-        if '-' in part:
-            start, end = map(int, part.split('-'))
-            scans.extend(range(start, end + 1))
-        else:
-            scans.append(int(part))
-    return scans
+from .utils import parse_scans
 
 
 def make_saving_dir(saving, filename):
@@ -63,10 +45,14 @@ def main():
         print(f"Error loading YAML config: {e}")
         sys.exit(1)
 
+    if not isinstance(config, dict):
+        print("Error: YAML configuration must be a mapping/dictionary.")
+        sys.exit(1)
+
     # Defaults from setup sections
-    setup_xrr = config.get('setup_xrr', {})
-    setup_gid = config.get('setup_gid', {})
-    visit_conf = config.get('visit', {})
+    setup_xrr = config.get('setup_xrr') or {}
+    setup_gid = config.get('setup_gid') or {}
+    visit_conf = config.get('visit') or {}
 
     owner = visit_conf.get('owner', 'PhD student')
     user = visit_conf.get('user', 'ESRF')
@@ -143,7 +129,8 @@ def main():
                     processor.save_reflectivity(format='dat')
 
                     processor.save_reflectivity(format='orso', owner=owner, creator=user, affiliation=user_affiliation)
-                    processor.plot_reflectivity(save=True)
+                    fig, _ = processor.plot_reflectivity(save=True)
+                    plt.close(fig)
                     
                 except Exception as e:
                     print(f"Error processing XRR scan {scan_item} in {filename}: {e}")
@@ -166,8 +153,8 @@ def main():
                     # Parse parameters
                     alpha_i = setup_gid.get('alpha_i_name', 'mu')
                     monitor = setup_gid.get('monitor_name', 'ionch2')
-                    px0 = int(setup_gid.get('PX0', 404))
-                    ppd = int(setup_gid.get('PPD', 165))
+                    px0 = float(setup_gid.get('PX0', 404))
+                    ppd = float(setup_gid.get('PPD', 165))
                     mythen_gap = int(setup_gid.get('mythen_gap', 100))
                     I0 = float(setup_gid.get('I0', 1e12))
 
@@ -178,10 +165,15 @@ def main():
                         gid_scans = parse_scans(str(scan_item))
                     except Exception as e:
                         print(f"Error parsing GID scan {scan_item}: {e}")
+                        continue
+
+                    if not gid_scans:
+                        continue
 
                     try:
                         gid_processor = GID(filename, gid_scans, PX0=px0, PPD=ppd, mythen_gap=mythen_gap, alpha_i_name=alpha_i, monitor_name=monitor, I0=I0, saving_dir=saving_dir)
-                        gid_processor.plot_quick_analysis(save=True)
+                        fig, _ = gid_processor.plot_quick_analysis(save=True)
+                        plt.close(fig)
                         gid_processor.save_image_h5()
                     except Exception as e:
                         logging.error(f"Error processing GID scan {scan_item}: {e}")

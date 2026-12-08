@@ -40,10 +40,6 @@ class App(tk.Tk):
         self.xrr_scan_str = tk.StringVar()
         self.z_scan_str = tk.StringVar()
         self.sample_size_str = tk.StringVar(value="1.0")
-        self.z_scan_str = tk.StringVar()
-        self.sample_size_str = tk.StringVar(value="1.0")
-        self.beam_size_str = tk.StringVar(value="10.0")
-        self.sample_size_str = tk.StringVar(value="1.0")
         self.beam_size_str = tk.StringVar(value="10.0")
         self.alpha_i_str = tk.StringVar(value="mu")
         self.px0_var = tk.StringVar(value="404")
@@ -207,17 +203,7 @@ class App(tk.Tk):
         except ValueError:
             messagebox.showerror("Error", "Invalid XRR scan format.")
             return
-            
-        # Z-Scan (Optional)
-        z_scan_input = self.z_scan_str.get()
-        z_processor = None
-        if z_scan_input:
-            try:
-                z_scans = parse_scans(z_scan_input)
-                z_processor = XRR(filename, z_scans, alpha_i_name='zgH')
-            except Exception as e:
-                messagebox.showwarning("Warning", f"Could not load Z-scan: {e}\nProcessing without normalization.")
-        
+
         # Dimensions
         try:
             sample_size = float(self.sample_size_str.get())
@@ -295,7 +281,7 @@ class App(tk.Tk):
 
 
         try:
-            processor = GID(filename, scans, PX0=gid_px0, PPD=gid_ppd, mythen_gap=gid_mythen_gap, save_path=saving_path)
+            processor = GID(filename, scans, PX0=gid_px0, PPD=gid_ppd, mythen_gap=gid_mythen_gap, saving_dir=saving_path)
             
             if self.save_dat_var.get():
                 processor.save_image_h5()
@@ -394,8 +380,6 @@ class App(tk.Tk):
 
         btn_save_graph = tk.Button(top, text="Save Graph", command=lambda: self.save_graph(fig))
         btn_save_graph.pack(pady=10)
-
-        plt.close()
 
     def save_graph(self, fig):
         filename = filedialog.asksaveasfilename(defaultextension=".png", filetypes=[("PNG files", "*.png"), ("PDF files", "*.pdf")],initialdir=self.saving_path.get())
