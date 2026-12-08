@@ -796,6 +796,229 @@ class GID:
         return (model - data)
 
     @staticmethod
+    def _find_best_step_split(r, a_left, a_right, xs, tau, loss_fn="msac"):
+        """
+        Find the globally optimal split index in sorted ``xs`` separating a left
+        segment (intercept ``a_left``) from a right segment (intercept ``a_right``)
+        in O(N) time using prefix/suffix cumulative bounded losses.
+        """
+        u_left = (r - a_left) / tau
+        u_right = (r - a_right) / tau
+        if loss_fn == "arctan":
+            loss_left = np.arctan(u_left ** 2)
+            loss_right = np.arctan(u_right ** 2)
+        else:
+            loss_left = np.minimum(u_left ** 2, 1.0)
+            loss_right = np.minimum(u_right ** 2, 1.0)
+
+        prefix_left = np.cumsum(loss_left)
+        suffix_right = np.cumsum(loss_right[::-1])[::-1]
+        total_loss = prefix_left[:-1] + suffix_right[1:]
+        best_k = int(np.argmin(total_loss))
+        best_loss = float(total_loss[best_k])
+        step_pos = 0.5 * (float(xs[best_k]) + float(xs[best_k + 1]))
+        return best_k, step_pos, best_loss
+
+    @staticmethod
+    def _fit_line_step_robust(x, y, detector_pixels=None, inlier_tol=5.0, n_trials=400, min_slope=1.0):
+        """
+        Outlier-robust fit of the piecewise-linear Mythen2 calibration model:
+            y(x) = intercept + slope * x + step * (x > step_pos)
+
+        Uses a deterministic MSAC (M-estimator Sample Consensus) search with
+        exact O(N) profile optimization of ``step_pos``, followed by iterative
+        Huber/soft-L1 refinement (``scipy.optimize.least_squares`` via lmfit)
+        and MAD residual clipping.
+
+        Returns:
+            Tuple[lmfit.MinimizerResult, np.ndarray]:
+                - ``out``: lmfit MinimizerResult containing fitted parameters.
+                - ``inlier_mask``: boolean array (same order as input ``x``)
+                  indicating points retained as inliers.
+        """
+        x = np.asarray(x, dtype=float)
+        y = np.asarray(y, dtype=float)
+        n = len(x)
+        if n < 4:
+            raise ValueError(f"Need at least 4 valid points to fit Mythen2 calibration, got {n}.")
+
+        order = np.argsort(x)
+        xs = x[order]
+        ys = y[order]
+
+        x_span = float(xs[-1] - xs[0])
+        if x_span <= 0:
+            raise ValueError("Calibration angle array has zero span.")
+
+        tau = float(inlier_tol)
+        rng = np.random.default_rng(42)
+
+        # Build candidate (i, j) point pairs likely to lie on the same detector module:
+        # Pool A: pairs within the same half of detector pixels (module 0 vs module 1)
+        # Pool B: pairs within 45% of the scan x-range (works even if step isn't centered)
+        mid_y = float(detector_pixels) / 2.0 if detector_pixels is not None else float(np.median(ys))
+        low_idx = np.flatnonzero(ys < mid_y)
+        high_idx = np.flatnonzero(ys >= mid_y)
+
+        cand_i = []
+        cand_j = []
+        for pool in (low_idx, high_idx):
+            if len(pool) >= 2:
+                k_samples = min(n_trials // 4, len(pool) * (len(pool) - 1) // 2)
+                if k_samples > 0:
+                    p1 = rng.choice(pool, size=k_samples, replace=True)
+                    p2 = rng.choice(pool, size=k_samples, replace=True)
+                    valid_pair = (p1 != p2) & (np.abs(xs[p2] - xs[p1]) > 0.02 * x_span)
+                    cand_i.append(p1[valid_pair])
+                    cand_j.append(p2[valid_pair])
+
+        # General pool across full dataset
+        p1 = rng.integers(0, n, size=n_trials)
+        p2 = rng.integers(0, n, size=n_trials)
+        dx = np.abs(xs[p2] - xs[p1])
+        valid_pair = (p1 != p2) & (dx > 0.02 * x_span) & (dx < 0.45 * x_span)
+        cand_i.append(p1[valid_pair])
+        cand_j.append(p2[valid_pair])
+
+        if cand_i:
+            all_i = np.concatenate(cand_i)
+            all_j = np.concatenate(cand_j)
+        else:
+            all_i = np.array([0], dtype=int)
+            all_j = np.array([n - 1], dtype=int)
+
+        # Fallback if very few points meant random sampling missed distinct pairs
+        if len(all_i) == 0:
+            all_i = np.arange(0, n - 1, dtype=int)
+            all_j = np.arange(1, n, dtype=int)
+
+        # Phase 1: Deterministic MSAC over candidate slopes + exact 1D mode for second module
+        best_loss = np.inf
+        best_init = None  # (slope, intercept, step, step_pos)
+
+        for i, j in zip(all_i, all_j):
+            dx_ij = xs[j] - xs[i]
+            if abs(dx_ij) < 1e-9:
+                continue
+            slope = float((ys[j] - ys[i]) / dx_ij)
+            # Reject flat horizontal lines (e.g. persistent hot pixel at constant channel)
+            if abs(slope) < min_slope:
+                continue
+
+            r = ys - slope * xs
+            a1 = float(r[i])
+            in1 = np.abs(r - a1) <= tau
+            if int(np.sum(in1)) < 2:
+                continue
+
+            # Refine a1 to median of cluster 1
+            a1 = float(np.median(r[in1]))
+            in1 = np.abs(r - a1) <= tau
+            rem = ~in1
+
+            if np.any(rem):
+                # Exact O(M log M) 1D mode search of width 2*tau for the second module
+                r_rem_sorted = np.sort(r[rem])
+                right_idx = np.searchsorted(r_rem_sorted, r_rem_sorted + 2.0 * tau, side="right")
+                counts = right_idx - np.arange(len(r_rem_sorted))
+                best_start = int(np.argmax(counts))
+                best_end = int(right_idx[best_start])
+                a2 = float(np.median(r_rem_sorted[best_start:best_end]))
+            else:
+                a2 = a1
+
+            # Evaluate both orientations (a1 left / a2 right, and vice versa)
+            for a_left, a_right in ((a1, a2), (a2, a1)):
+                _, x0, loss = GID._find_best_step_split(r, a_left, a_right, xs, tau, loss_fn="msac")
+                if loss < best_loss:
+                    best_loss = loss
+                    best_init = (slope, a_left, a_right - a_left, x0)
+
+        if best_init is None:
+            # Ultimate fallback if all sampled slopes were near zero
+            slope0 = float((ys[-1] - ys[0]) / x_span)
+            intercept0 = float(np.median(ys - slope0 * xs))
+            best_init = (slope0, intercept0, 0.0, float(0.5 * (xs[0] + xs[-1])))
+
+        slope, intercept, step, step_pos = best_init
+
+        # Phase 2: Iterative soft-L1 refinement alternating continuous solve & exact step_pos update
+        def _fit_fixed_step_pos(x_sub, y_sub, s0, b0, st0, x0, f_scale):
+            params = lmfit.create_params(
+                slope={"value": s0},
+                intercept={"value": b0},
+                step={"value": st0},
+                step_pos={"value": x0, "vary": False},
+            )
+            return lmfit.minimize(
+                GID.line_step_fitting,
+                params,
+                args=(x_sub,),
+                kws={"data": y_sub},
+                method="least_squares",
+                loss="soft_l1",
+                f_scale=f_scale,
+            )
+
+        res = ys - GID.line_step(xs, slope, intercept, step_pos, step)
+        inliers_sorted = np.abs(res) <= tau
+        if int(np.sum(inliers_sorted)) < 4:
+            inliers_sorted = np.ones(n, dtype=bool)
+
+        for _ in range(3):
+            mad = float(np.median(np.abs(res[inliers_sorted])))
+            sigma = max(1.4826 * mad, 0.5)
+            # Fit on current inliers with soft_l1 so high-leverage edge outliers cannot bias the slope
+            out = _fit_fixed_step_pos(
+                xs[inliers_sorted],
+                ys[inliers_sorted],
+                slope,
+                intercept,
+                step,
+                step_pos,
+                f_scale=sigma,
+            )
+            slope = float(out.params["slope"].value)
+            intercept = float(out.params["intercept"].value)
+            step = float(out.params["step"].value)
+
+            # Re-optimize step_pos globally using bounded redescending arctan loss
+            r = ys - slope * xs
+            _, step_pos, _ = GID._find_best_step_split(
+                r, intercept, intercept + step, xs, max(2.0 * sigma, 2.0), loss_fn="arctan"
+            )
+            res = ys - GID.line_step(xs, slope, intercept, step_pos, step)
+            mad = float(np.median(np.abs(res[inliers_sorted])))
+            sigma = max(1.4826 * mad, 0.5)
+            new_inliers = np.abs(res) <= max(3.5 * sigma, 2.0)
+            if int(np.sum(new_inliers)) >= 4:
+                inliers_sorted = new_inliers
+
+        # Center step_pos cleanly in the gap between left and right inliers when both exist
+        left_in = xs[inliers_sorted & (xs <= step_pos)]
+        right_in = xs[inliers_sorted & (xs > step_pos)]
+        if len(left_in) > 0 and len(right_in) > 0:
+            step_pos = 0.5 * (float(left_in.max()) + float(right_in.min()))
+
+        # Final robust fit on clean inliers (soft_l1 protects against any borderline edge-clipped points)
+        mad_final = float(np.median(np.abs(res[inliers_sorted])))
+        f_scale_final = max(1.4826 * mad_final, 0.5)
+        out = _fit_fixed_step_pos(
+            xs[inliers_sorted],
+            ys[inliers_sorted],
+            slope,
+            intercept,
+            step,
+            step_pos,
+            f_scale=f_scale_final,
+        )
+
+        # Map inlier mask back to original input order
+        inlier_mask = np.zeros(n, dtype=bool)
+        inlier_mask[order] = inliers_sorted
+        return out, inlier_mask
+
+    @staticmethod
     def calibrate_mythen(filename, scanN, plot=True):
 
         detector_name = 'mythen2'
@@ -811,36 +1034,87 @@ class GID:
             print(f"Error loading scan {scanN}: {e}")
             raise
 
-        beam_pos = np.argmax(mythen, axis=1)
+        mythen = np.asarray(mythen, dtype=float)
+        angle = np.asarray(angle, dtype=float)
+        if mythen.ndim != 2 or angle.ndim != 1 or len(angle) != mythen.shape[0]:
+            raise ValueError(
+                f"Expected Mythen 1D-detector scan array of shape (n_points, n_pixels) "
+                f"aligned with 1D angle array, got {mythen.shape} and {angle.shape}."
+            )
+
+        beam_pos = np.argmax(mythen, axis=1).astype(float)
         beam_int = np.max(mythen, axis=1)
-        beam_pos = np.ma.masked_array(beam_pos, np.array(beam_int) < 2 * np.mean(mythen))
 
-        gap_cen = (min(angle[~beam_pos.mask]) + max(angle[~beam_pos.mask])) / 2
+        # Robust per-frame peak-above-background detection (immune to cosmic-ray mean inflation)
+        finite_mask = np.isfinite(angle) & np.isfinite(beam_int)
+        frame_med = np.median(mythen, axis=1)
+        frame_mad = np.median(np.abs(mythen - frame_med[:, np.newaxis]), axis=1)
+        snr_mask = finite_mask & (beam_int > frame_med + np.maximum(5.0 * 1.4826 * frame_mad, 1e-12))
 
-        fit_params = lmfit.create_params(slope=-170, intercept=10000, step=100, step_pos=gap_cen)
+        global_med = float(np.median(mythen))
+        if global_med > 0:
+            snr_mask &= (beam_int > 2.0 * global_med)
 
-        out = lmfit.minimize(GID.line_step_fitting, fit_params, args=(angle[~beam_pos.mask],),
-                             kws={'data': beam_pos[~beam_pos.mask]})
+        # Reject faint stray-photon frames (e.g. inside the physical module gap on photon-counting detectors)
+        valid_mask = snr_mask
+        if np.any(snr_mask):
+            ref_int = float(np.percentile(beam_int[snr_mask], 80))
+            strong_mask = snr_mask & (beam_int >= 0.05 * ref_int)
+            if int(np.sum(strong_mask)) >= 6:
+                valid_mask = strong_mask
+
+        if int(np.sum(valid_mask)) < 4:
+            raise ValueError(f"Not enough valid beam frames found in scan #{scanN} for Mythen calibration.")
+
+        valid_angle = angle[valid_mask]
+        valid_pos = beam_pos[valid_mask]
+
+        out, valid_inliers = GID._fit_line_step_robust(
+            valid_angle,
+            valid_pos,
+            detector_pixels=mythen.shape[1],
+        )
+
+        # Build full-length inlier / outlier masks for plotting
+        inlier_mask = np.zeros(len(angle), dtype=bool)
+        inlier_mask[valid_mask] = valid_inliers
+        outlier_mask = valid_mask & (~inlier_mask)
+
+        ppd = float(np.round(-out.params['slope'].value, 3))
+        gap = int(np.round(out.params['step'].value))
 
         if plot:
-            fig, ax = plt.subplots(1,1, figsize = (6,3), layout='tight')
-            ax.plot(angle, beam_pos, 'o', alpha = 0.2)
-            ax.plot(angle, GID.line_step_fitting(out.params, angle))
+            fig, ax = plt.subplots(1, 1, figsize=(6, 3), layout='tight')
+            ax.plot(angle[inlier_mask], beam_pos[inlier_mask], 'o', alpha=0.4, label='Inliers')
+            if np.any(outlier_mask):
+                ax.plot(angle[outlier_mask], beam_pos[outlier_mask], 'rx', alpha=0.7, label='Outliers')
+
+            sort_idx = np.argsort(angle)
+            ax.plot(angle[sort_idx], GID.line_step_fitting(out.params, angle[sort_idx]), '-', label='Fit')
 
             ax.set_xlabel('gam, degree')
             ax.set_ylabel('beam position, px')
-            ax.set_xlim(np.min(angle[~beam_pos.mask]), np.max(angle[~beam_pos.mask]))
-            ax.set_ylim(np.min(beam_pos[~beam_pos.mask]), np.max(beam_pos[~beam_pos.mask]))
 
-            ax.text(34, 500, f"PPD = {-out.params['slope'].value:.2f}, \nmythen_gap = {int(out.params['step'].value)}")
+            x_in = angle[inlier_mask]
+            y_in = beam_pos[inlier_mask]
+            x_pad = 0.05 * max(float(np.ptp(x_in)), 1e-6)
+            y_pad = 0.05 * max(float(np.ptp(y_in)), 1.0)
+            ax.set_xlim(float(np.min(x_in)) - x_pad, float(np.max(x_in)) + x_pad)
+            ax.set_ylim(float(np.min(y_in)) - y_pad, float(np.max(y_in)) + y_pad)
+            ax.legend(loc='upper right', fontsize='small')
+
+            ax.text(
+                0.04,
+                0.08,
+                f"PPD = {ppd:.2f}\nmythen_gap = {gap}",
+                transform=ax.transAxes,
+                bbox=dict(boxstyle='round', facecolor='white', alpha=0.8),
+            )
             if isinstance(plot, str):
                 fig.savefig(plot)
                 plt.close(fig)
             else:
                 plt.show()
-
-        ppd = float(np.round(-out.params['slope'].value, 3))
-        gap = int(out.params['step'].value)
 
         return ppd, gap
 
